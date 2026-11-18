@@ -1,4 +1,8 @@
-"""Minimum-volume covering set (MVCS) baseline: a p-norm ball around F(x),
+"""Reference: S. Braun, L. Aolaritei, M. I. Jordan and F. Bach, "Minimum volume conformal sets for multivariate
+regression", Journal of the American Statistical Association, 2026 (arXiv:2503.19068).
+Authors' code: https://github.com/ElSacho/MVCS
+
+Minimum-volume covering set (MVCS) baseline: a p-norm ball around F(x),
 
     C(x; q) = { y : || Lambda(x) (y - F(x)) ||_p <= q },    Lambda(x) = A(x) A(x)^T + ridge I,
 

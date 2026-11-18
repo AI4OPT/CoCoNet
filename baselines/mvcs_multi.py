@@ -1,4 +1,8 @@
-"""Multi-norm MVCS baseline, run with the MVCS authors' own code (fetch it with
+"""Reference: S. Braun, L. Aolaritei, M. I. Jordan and F. Bach, "Minimum volume conformal sets for multivariate
+regression", Journal of the American Statistical Association, 2026 (arXiv:2503.19068).
+Authors' code: https://github.com/ElSacho/MVCS (cloned by scripts/get_mvcs.sh at commit 9e9ec51).
+
+Multi-norm MVCS baseline, run with the MVCS authors' own code (fetch it with
 `bash scripts/get_mvcs.sh`, which clones their repository at a fixed commit into third_party/MVCS).
 
 One global set, the same for every input: C(x) = F(x) + {r : s(r) <= q}. The authors' score rotates
@@ -15,7 +19,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-AUTHORS_CODE = Path(__file__).resolve().parents[2] / "third_party" / "MVCS" / "experiments" / "one_matrix_MVCS" / "code"
+AUTHORS_CODE = Path(__file__).resolve().parents[1] / "third_party" / "MVCS" / "experiments" / "one_matrix_MVCS" / "code"
 N_SPLITS = 2
 
 

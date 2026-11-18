@@ -1,4 +1,8 @@
-"""Training of the MVCS model: Adam (separate learning rates for the matrix net and p) with a
+"""Reference: S. Braun, L. Aolaritei, M. I. Jordan and F. Bach, "Minimum volume conformal sets for multivariate
+regression", Journal of the American Statistical Association, 2026 (arXiv:2503.19068).
+Authors' code: https://github.com/ElSacho/MVCS
+
+Training of the MVCS model: Adam (separate learning rates for the matrix net and p) with a
 cosine schedule and gradient clipping. With `convex`, p is projected onto p >= 1 after every
 step; otherwise p = max(|p|, p_min). The
 kept epoch is the one with the smallest validation objective, which also drives early stopping."""
@@ -9,7 +13,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from coconet.conformal.mvcs import MvcsModel, MvcsScore
+from baselines.mvcs import MvcsModel, MvcsScore
 
 
 @dataclass

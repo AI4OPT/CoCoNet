@@ -5,3 +5,5 @@ logs/
 third_party/
 data/raw/*.part
 .ipynb_checkpoints/
+data/raw/household_power_consumption.txt
+data/raw/online_retail_II.xlsx

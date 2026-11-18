@@ -1,4 +1,7 @@
-"""Pullback conformal sets (PBS) on an amortized conditional neural optimal-transport model (AC-NQR_U).
+"""Reference: V. Kondratyev, A. Fishkov, N. Kotelevskii, M. Hegazy, R. Flamary, M. Panov and E. Moulines, "Neural
+optimal transport meets multivariate conformal prediction", arXiv:2509.25444, 2025. Implemented from the paper.
+
+Pullback conformal sets (PBS) on an amortized conditional neural optimal-transport model (AC-NQR_U).
 
 Model. A potential phi(u, x), strongly convex in u: a partially input-convex network plus
 (alpha / 2) ||u||^2 with alpha = exp(w) learned. The vector quantile is Q(u, x) = grad_u phi(u, x)

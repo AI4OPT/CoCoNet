@@ -1,4 +1,7 @@
-"""Ellipsoidal conformity scores s(x, r) = sqrt(r^T Sigma(x)^-1 r).
+"""Reference: S. Messoudi, S. Destercke and S. Rousseau, "Ellipsoidal conformal inference for multi-target
+regression", Conformal and Probabilistic Prediction with Applications (COPA), 2022. Implemented from the paper.
+
+Ellipsoidal conformity scores s(x, r) = sqrt(r^T Sigma(x)^-1 r).
 
     global   Sigma(x) = covariance of the training residuals
     local    Sigma(x) = w Cov_local(x) + (1 - w) Sigma_global, Cov_local from the residuals of

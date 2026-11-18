@@ -15,12 +15,13 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from scipy.stats import chi2, kstest
 
 from coconet.conformal.calibration import conformal_threshold
-from coconet.conformal.ellipsoid import GlobalEllipsoid, LocalEllipsoid
-from coconet.conformal import pbs
-from coconet.conformal.empirical_copula import EmpiricalCopula
-from coconet.conformal.mvcs_multi import MultiNormMvcs
+from baselines import contra, gcqr, japan, otcp, pbs
+from baselines.ellipsoid import GlobalEllipsoid, LocalEllipsoid
+from baselines.empirical_copula import EmpiricalCopula
+from baselines.mvcs_multi import MultiNormMvcs
 from coconet.data.loaders import load_dataset
 from coconet.data.preprocessing import Preprocessor
 from coconet.data.splits import four_way_split, train_val_split
@@ -29,7 +30,7 @@ from coconet.models.mlp import MLP
 from coconet.models.spline import SplineScore, compute_knots
 from coconet.models.volume_estimator import Gauge, estimate_log_volumes, log_volume_converged, pick_budget
 from coconet.training.lambda_search import search_lambdas
-from coconet.training.train_mvcs import MvcsConfig, train_mvcs
+from baselines.train_mvcs import MvcsConfig, train_mvcs
 from coconet.training.train_point import PointTrainConfig, train_mlp
 from coconet.training.train_score import TrainSettings
 from coconet.utils import read_json, residual_sha, set_seed, sha256_file
@@ -41,7 +42,8 @@ MULTIVARIATE_METHODS = ("absolute_residual", "empirical_copula", "global_ellipso
                         "mvcs", "spline", "spline_l1", "icnn")
 UNIVARIATE_METHODS = ("absolute_residual", "locally_weighted", "mvcs", "spline", "icnn")
 # further baselines of the extended multivariate comparison
-EXTRA_METHODS = ("mvcs_free", "mvcs_multi", "mvcs_multi_free", "pbs")
+EXTRA_METHODS = ("mvcs_free", "mvcs_multi", "mvcs_multi_free", "pbs", "gcqr", "grcp", "otcp", "otcp_plus", "contra",
+                 "japan")
 ALL_METHODS = MULTIVARIATE_METHODS + EXTRA_METHODS + ("locally_weighted",)
 
 
@@ -175,6 +177,7 @@ class Fitted:
     extra: dict = field(default_factory=dict)
     history: list = field(default_factory=list)
     gauge: callable = None      # device -> (score(rows, r), rows, tau): the region for the shared volume estimator
+    zero_volume_ok: bool = False  # Monte Carlo volumes that can be 0 at a single x
 
 
 def _t(a):
@@ -370,6 +373,205 @@ def run_pbs(data, cfg, alpha, seed):
                   extra={"selected": chosen, "tuning_candidates": candidates})
 
 
+def _f64(*arrays):
+    return [np.asarray(a, dtype=float) for a in arrays]
+
+
+def run_gcqr(data, cfg, alpha, seed):
+    """GCQR: every configuration is trained on D_score; the one with the lowest validation
+    geometric-quantile loss is kept. Volume by the paper's ball Monte Carlo on a fixed subset of test points."""
+    c = cfg["gcqr"]
+    r0, d = 1.0 - alpha, data.d
+    xs, rs, xv, rv, xc, rc = _f64(data.x_score, data.r_score, data.x_val, data.r_val, data.x_cal, data.r_cal)
+    t0 = time.time()
+    fits = []
+    for hidden, layers, lr in c["configurations"]:
+        model, val_loss, epochs = gcqr.train(xs, rs, xv, rv, int(hidden), int(layers), float(lr), float(c["mu"]),
+                                             int(c["max_epochs"]), int(c["batch_size"]), int(c["patience"]), seed)
+        print(f"gcqr hidden={hidden} layers={layers} lr={lr}: validation loss {val_loss:.5f} ({epochs} epochs)")
+        fits.append((val_loss, [int(hidden), int(layers), float(lr)], model))
+    val_loss, chosen, model = min(fits, key=lambda f: f[0])
+    train_seconds = time.time() - t0
+    q = conformal_threshold(gcqr.scores(model, xc, rc, r0, seed=seed), alpha)
+    n_draws = int(c["volume_draws"])
+
+    def volume(x):
+        x = np.asarray(x, dtype=float)
+        rows = np.random.default_rng(seed).choice(len(x), size=min(len(x), int(c["volume_points"])), replace=False)
+        out = [gcqr.volume(model, x[i], q, r0, d, N=n_draws, seed=seed + 2 + k) for k, i in enumerate(rows)]
+        hits = sum(frac * n_draws for _, frac in out)
+        volume.certificate = {"volume_points": len(rows), "volume_mc_hits": hits,
+                              "volume_measurable": bool(hits >= c["min_hits"])}
+        return np.array([v for v, _ in out])
+
+    return Fitted("gcqr", q, model, volume=volume,
+                  contains=lambda x, r: gcqr.scores(model, *_f64(x, r), r0, seed=seed + 1) <= q,
+                  train_seconds=train_seconds, n_params=sum(p.numel() for p in model.parameters()),
+                  extra={"selected": chosen, "validation_loss": val_loss}, zero_volume_ok=True)
+
+
+def run_grcp(data, cfg, alpha, seed):
+    """GRCP: bandwidth h = c x median input distance. Each c is calibrated on one half of the validation
+    split; the coverage-admissible c with the smallest mean volume on the other half is kept."""
+    c = cfg["grcp"]
+    xs, rs, xv, rv, xc, rc = _f64(data.x_score, data.r_score, data.x_val, data.r_val, data.x_cal, data.r_cal)
+    t0 = time.time()
+    xm = gcqr.median_distance(xs)
+    perm = np.random.default_rng(seed).permutation(len(xv))
+    va, vb = perm[:len(perm) // 2], perm[len(perm) // 2:]
+    vb_vol = vb[:min(len(vb), int(c["selection_volume_points"]))]
+    candidates = []
+    for factor in c["bandwidth_factors"]:
+        K = gcqr.KernelRank(xs, rs, factor * xm)
+        qa = conformal_threshold(K.rank_norm(xv[va], rv[va]), alpha)
+        cov = float(np.mean(K.rank_norm(xv[vb], rv[vb]) <= qa))
+        vol = float(np.mean([K.volume(xv[i], qa, N=int(c["selection_volume_draws"]), seed=int(i))[0] for i in vb_vol]))
+        print(f"grcp c={factor:g}: validation coverage {cov:.3f}, validation volume {vol:.4g}")
+        candidates.append({"bandwidth_factor": float(factor), "validation_coverage": cov, "validation_volume": vol})
+    admissible = [s for s in candidates if s["validation_coverage"] >= 1 - alpha - c["coverage_slack"]] or candidates
+    factor = min(admissible, key=lambda s: s["validation_volume"])["bandwidth_factor"]
+    K = gcqr.KernelRank(xs, rs, factor * xm)
+    train_seconds = time.time() - t0
+    q = conformal_threshold(K.rank_norm(xc, rc), alpha)
+    n_draws = int(c["volume_draws"])
+
+    def volume(x):
+        x = np.asarray(x, dtype=float)
+        rows = np.random.default_rng(seed).choice(len(x), size=min(len(x), int(c["volume_points"])), replace=False)
+        out = [K.volume(x[i], q, N=n_draws, seed=int(i)) for i in rows]
+        hits = sum(frac * n_draws for _, frac, _ in out)
+        edge = float(np.mean([e for _, _, e in out]))
+        volume.certificate = {"volume_points": len(rows), "volume_mc_hits": hits,
+                              "volume_measurable": bool(hits >= c["min_hits"]), "volume_edge_fraction": edge,
+                              "unbounded": bool(edge > c["edge_fraction"])}
+        return np.array([v for v, _, _ in out])
+
+    return Fitted("grcp", q, K, volume=volume, contains=lambda x, r: K.rank_norm(*_f64(x, r)) <= q,
+                  train_seconds=train_seconds, n_params=0,
+                  extra={"bandwidth_factor": factor, "bandwidth": factor * xm, "tuning_candidates": candidates},
+                  zero_volume_ok=True)
+
+
+def run_otcp(data, cfg, alpha, seed, plus):
+    """OT-CP / OT-CP+ with the authors' code. Their calibration data are D_score (training part) and D_cal."""
+    c = cfg["otcp"]
+    ot = otcp.authors_module()
+    X = np.concatenate(_f64(data.x_score, data.x_cal))
+    S = np.concatenate(_f64(data.r_score, data.r_cal))
+    t0 = time.time()
+    np.random.seed(seed)
+    otcp.seed_halton(ot, seed)
+    if not plus:
+        thr, mu, psi, _, _ = ot.MultivQuantileTreshold(S, alpha=1 - alpha)
+        k = None
+
+        def contains(x, r):
+            return np.linalg.norm(ot.RankFunc(np.asarray(r, dtype=float), mu, psi), axis=1) <= thr
+
+        def volume(x):
+            v, hits, draws = otcp.volume(thr, mu, psi, S, int(c["min_hits"]), int(c["max_calls"]))
+            volume.certificate = {"volume_mc_hits": hits, "volume_mc_draws": draws,
+                                  "volume_measurable": bool(hits >= c["min_hits"])}
+            return np.full(len(x), v)
+    else:
+        k = otcp.n_neighbors(len(S), data.n_pred + data.n_score + data.n_cal + data.n_test)
+        thr, knn, S1, mu = ot.MultivQuantileTreshold_Adaptive(S, X, k, 1 - alpha)
+        local = []                                   # (psi, neighbour scores) of each test point, from contains
+
+        def contains(x, r):
+            local.clear()
+            inside = []
+            for xi, ri in zip(*_f64(x, r)):
+                rank, psi, Y = ot.ConditionalRank_Adaptive(ri, xi, knn, S1, n_neighbors=k, mu=mu)
+                local.append((psi, Y))
+                inside.append(np.linalg.norm(rank) <= thr)
+            return np.array(inside)
+
+        def volume(x):
+            out = [otcp.volume(thr, mu, psi, Y, int(c["min_hits"]), int(c["max_calls"])) for psi, Y in local]
+            hits = min(h for _, h, _ in out)
+            volume.certificate = {"volume_mc_hits_min": hits, "volume_measurable": bool(hits >= c["min_hits"])}
+            return np.array([v for v, _, _ in out])
+    train_seconds = time.time() - t0
+    return Fitted("otcp_plus" if plus else "otcp", float(thr), None, volume=volume, contains=contains,
+                  train_seconds=train_seconds, n_params=0,
+                  extra={"n_neighbors": k, "n_calibration": len(S), "unbounded": bool(otcp.unbounded(mu, thr))},
+                  zero_volume_ok=True)
+
+
+def run_contra(data, cfg, alpha, seed):
+    """CONTRA: one flow per (layers, width) of the grid, each stopped at its best validation NLL; the kept one
+    has validation latents closest to a standard Gaussian (KS distance of ||z||^2 to chi2_d)."""
+    c = cfg["contra"]
+    d = data.d
+    xs, rs, xv, rv, rc = _f64(data.x_score, data.r_score, data.x_val, data.r_val, data.r_cal)
+    t0 = time.time()
+    candidates = []
+    for layers, hidden in itertools.product(c["n_layers"], c["hidden"]):
+        fc = contra.FlowConfig(int(layers), int(hidden), int(c["net_layers"]), int(c["max_epochs"]),
+                               float(c["learning_rate"]), int(c["batch_size"]), seed)
+        m = contra.train_flow(xs, rs, fc, xv, rv)
+        diverged = not all(torch.isfinite(p).all() for p in m.parameters())
+        zv = contra.latent_norms(m, xv, rv)
+        ks = float(kstest(zv ** 2, chi2(d).cdf).statistic) if np.isfinite(zv).all() and not diverged else float("inf")
+        print(f"contra {layers} layers x {hidden}: validation KS {ks:.4f} (epoch {m.best_epoch})")
+        candidates.append((ks, {"n_layers": int(layers), "hidden": int(hidden), "epoch": m.best_epoch}, m))
+    finite = [f for f in candidates if np.isfinite(f[0])]
+    ks, chosen, model = min(finite, key=lambda f: f[0]) if finite else candidates[-1]
+    train_seconds = time.time() - t0
+    s_cal = contra.latent_norms(model, data.x_cal, rc)
+    radius = conformal_threshold(np.where(np.isfinite(s_cal), s_cal, np.finfo(float).max), alpha)
+    if radius >= np.finfo(float).max:
+        radius = float("inf")
+    v = c["volume"]
+
+    def contains(x, r):
+        s = contra.latent_norms(model, *_f64(x, r))
+        return np.isfinite(s) & (s <= radius)
+
+    def volume(x):
+        if not np.isfinite(radius):
+            return np.full(len(x), np.inf)
+        vol, draws, converged = contra.volumes(model, np.asarray(x, dtype=float), radius, seed, int(v["block"]),
+                                               int(v["max_level"]), float(v["tolerance_pct"]))
+        volume.certificate = {"volume_mc_draws": draws, "volume_converged": converged}
+        return vol
+
+    return Fitted("contra", radius, model, volume=volume, contains=contains, train_seconds=train_seconds,
+                  n_params=sum(p.numel() for p in model.parameters()), selected_epoch=chosen["epoch"],
+                  extra={"selected": chosen, "validation_ks": ks})
+
+
+def run_japan(data, cfg, alpha, seed):
+    """JAPAN: one flow, stopped at its best validation NLL; volume on the GPU when one is visible."""
+    c = cfg["japan"]
+    xs, rs, xv, rv, rc = _f64(data.x_score, data.r_score, data.x_val, data.r_val, data.r_cal)
+    t0 = time.time()
+    fc = contra.FlowConfig(int(c["n_layers"]), int(c["hidden"]), int(c["net_layers"]), int(c["max_epochs"]),
+                           float(c["learning_rate"]), int(c["batch_size"]), seed, lr_decay=float(c["lr_decay"]))
+    model = contra.train_flow(xs, rs, fc, xv, rv)
+    train_seconds = time.time() - t0
+    s_cal = -japan.log_density(model, data.x_cal, rc)
+    tau = -conformal_threshold(np.where(np.isfinite(s_cal), s_cal, np.finfo(float).max), alpha)
+    v = c["volume"]
+
+    def contains(x, r):
+        lp = japan.log_density(model, *_f64(x, r))
+        return np.isfinite(lp) & (lp >= tau)
+
+    def volume(x):
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        area, draws, converged = japan.areas(model, np.asarray(x, dtype=float), tau, seed, device, int(v["block"]),
+                                             int(v["max_level"]), float(v["tolerance_pct"]))
+        volume.certificate = {"volume_mc_draws": draws, "volume_converged": converged,
+                              "volume_device": torch.cuda.get_device_name(0) if device == "cuda" else "cpu"}
+        return area
+
+    return Fitted("japan", tau, model, volume=volume, contains=contains, train_seconds=train_seconds,
+                  n_params=sum(p.numel() for p in model.parameters()), selected_epoch=model.best_epoch,
+                  zero_volume_ok=True)
+
+
 # ------------------------------------------------------------------------------------------
 # learned scores
 # ------------------------------------------------------------------------------------------
@@ -525,6 +727,16 @@ def run_method(method, data, cfg, tuned=None, device="cpu", encoder_input="xf"):
         return run_mvcs_multi(data, cfg, alpha, data.seed, convex=(method == "mvcs_multi"))
     if method == "pbs":
         return run_pbs(data, cfg, alpha, data.seed)
+    if method == "gcqr":
+        return run_gcqr(data, cfg, alpha, data.seed)
+    if method == "grcp":
+        return run_grcp(data, cfg, alpha, data.seed)
+    if method in ("otcp", "otcp_plus"):
+        return run_otcp(data, cfg, alpha, data.seed, plus=(method == "otcp_plus"))
+    if method == "contra":
+        return run_contra(data, cfg, alpha, data.seed)
+    if method == "japan":
+        return run_japan(data, cfg, alpha, data.seed)
     if method in ("spline", "spline_l1"):
         return run_spline(data, cfg, alpha, data.seed, tuned, norm="inf" if method == "spline" else "l1")
     if method == "icnn":
@@ -534,10 +746,11 @@ def run_method(method, data, cfg, tuned=None, device="cpu", encoder_input="xf"):
 
 def evaluate(fit, data, alpha):
     """Joint test coverage and mean test volume on the original target scale. A cell with a
-    non-finite or non-positive volume is marked invalid."""
+    non-finite or non-positive volume is marked invalid (zero is allowed for the Monte Carlo baselines),
+    and one whose Monte Carlo volume has too few hits is marked not_measurable."""
     covered = fit.contains(data.x_test, data.r_test)
     v_std = np.asarray(fit.volume(data.x_test), dtype=float)
-    invalid = int((~np.isfinite(v_std) | (v_std <= 0)).sum())
+    invalid = int((~np.isfinite(v_std) | ((v_std < 0) if fit.zero_volume_ok else (v_std <= 0))).sum())
     v = v_std * np.exp(float(np.sum(np.log(data.target_std))))
     d = data.d
     row = {"dataset": data.dataset, "seed": data.seed, "method": fit.method, "d": d, "alpha": alpha,
@@ -545,7 +758,7 @@ def evaluate(fit, data, alpha):
            "volume": float(np.mean(v)) if invalid == 0 else float("nan"),
            "volume_standardized": float(np.mean(v_std)) if invalid == 0 else float("nan"),
            "size": float(np.mean(v) ** (1.0 / d)) if invalid == 0 else float("nan"),
-           "q_hat": fit.q_hat, "n_test": int(len(v_std)), "n_invalid_volumes": invalid,
+           "q_hat": fit.q_hat, "n_test": int(len(covered)), "n_invalid_volumes": invalid,
            "status": "success" if invalid == 0 else "invalid",
            "train_seconds": fit.train_seconds, "n_params": fit.n_params, "selected_epoch": fit.selected_epoch,
            "n_pred": data.n_pred, "n_score": data.n_score, "n_cal": data.n_cal, "input_dim": data.input_dim,
@@ -555,6 +768,8 @@ def evaluate(fit, data, alpha):
     if hasattr(fit.volume, "doubling"):                    # PBS: mean volume at each budget
         row["volume_by_budget_standardized"] = fit.volume.doubling
     row.update({k: v for k, v in fit.extra.items() if k not in ("lambda_candidates", "tuning_candidates")})
+    if row.get("volume_measurable") is False and row["status"] == "success":
+        row["status"] = "not_measurable"
     return row
 
 

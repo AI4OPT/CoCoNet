@@ -44,39 +44,59 @@ D<sub>test</sub> by joint coverage and size (mean volume)<sup>1/d</sup>.
 | 🔷 **Synthetic shapes** | ellipse, rectangle, triangle and trapezoid with a known optimal 90% region |
 | 📊 **Multivariate benchmark** | 30 datasets, response dimension d = 2 to 16 |
 | 📈 **Univariate benchmark** | 6 datasets |
-| ⚖️ **Extended comparison** | MVCS with free exponents, multi-norm MVCS and PBS |
+| ⚖️ **Extended comparison** | MVCS with free exponents, multi-norm MVCS, PBS, GCQR, GRCP, OT-CP, OT-CP+, CONTRA and JAPAN |
 
-All at 90% target coverage over five seeds. The repository ships code and raw data only: **no
+All at 90% target coverage, over ten seeds for the multivariate benchmark and five for the univariate
+benchmark and the synthetic shapes. The repository ships code and raw data only: **no
 results, fitted models or tuned settings are stored**; every number comes from running the
 experiments.
 
 ## Methods
 
-| Method | `--method` | Prediction region |
-|---|---|---|
-| **CoCoNet<sub>ICNN</sub>** | `icnn` | sublevel set of an input-convex neural network score |
-| **CoCoNet<sub>Spline-ℓ∞</sub>** | `spline` | rotated box from convex piecewise-linear scores |
-| **CoCoNet<sub>Spline-ℓ1</sub>** | `spline_l1` | asymmetric polytope: the same scores summed (multivariate only; it reuses the spline's tuning) |
-| Abs. Res. | `absolute_residual` | axis-aligned box, s = max<sub>j</sub> \|r<sub>j</sub>\| on standardized residuals |
-| Emp. Cop. | `empirical_copula` | axis-aligned box from the empirical copula of normalized scores |
-| G-Ellip. | `global_ellipsoid` | one Mahalanobis ellipsoid |
-| L-Ellip. | `local_ellipsoid` | k-nearest-neighbour local covariance ellipsoid |
-| MVCS | `mvcs` | convex (q ≥ 1) minimum-volume covering set |
-| LW-SC | `locally_weighted` | locally weighted split-conformal interval (univariate only) |
+| Method | `--method` | Prediction region | Code source |
+|---|---|---|---|
+| **CoCoNet<sub>ICNN</sub>** | `icnn` | sublevel set of an input-convex neural network score | this repository |
+| **CoCoNet<sub>Spline-ℓ∞</sub>** | `spline` | rotated box from convex piecewise-linear scores | this repository |
+| **CoCoNet<sub>Spline-ℓ1</sub>** | `spline_l1` | asymmetric polytope: the same scores summed (multivariate only; it reuses the spline's tuning) | this repository |
+| Abs. Res. | `absolute_residual` | axis-aligned box, s = max<sub>j</sub> \|r<sub>j</sub>\| on standardized residuals | paper: Lei et al., JASA 2018 |
+| Emp. Cop. | `empirical_copula` | axis-aligned box from the empirical copula of normalized scores | paper: Messoudi et al., Pattern Recognition 2021 |
+| G-Ellip. | `global_ellipsoid` | one Mahalanobis ellipsoid | paper: Johnstone and Cox, COPA 2021 |
+| L-Ellip. | `local_ellipsoid` | k-nearest-neighbour local covariance ellipsoid | paper: Messoudi et al., COPA 2022 |
+| MVCS | `mvcs` | convex (q ≥ 1) minimum-volume covering set | paper: Braun et al., JASA 2026 |
+| LW-SC | `locally_weighted` | locally weighted split-conformal interval (univariate only) | paper: Lei et al., JASA 2018 |
 
 <details>
 <summary><b>Extended comparison</b> (multivariate only)</summary>
 
-| Method | `--method` | Prediction region |
-|---|---|---|
-| MVCS, free q | `mvcs_free` | the same set with a free exponent (q ≥ 0.1, not convex when q < 1) |
-| MVCS multi-norm, q ≥ 1 | `mvcs_multi` | one global set: after a rotation, a scaled q<sub>j</sub>-norm ball in each of 4 regions (signs of the first two rotated coordinates), every q<sub>j</sub> ≥ 1 |
-| MVCS multi-norm, free q | `mvcs_multi_free` | the same with free exponents |
-| PBS | `pbs` | pullback of a Euclidean ball through a conditional neural optimal-transport map |
+| Method | `--method` | Prediction region | Code source |
+|---|---|---|---|
+| MVCS, free q | `mvcs_free` | the same set with a free exponent (q ≥ 0.1, not convex when q < 1) | paper: Braun et al., JASA 2026 |
+| MVCS multi-norm, q ≥ 1 | `mvcs_multi` | one global set: after a rotation, a scaled q<sub>j</sub>-norm ball in each of 4 regions (signs of the first two rotated coordinates), every q<sub>j</sub> ≥ 1 | authors' code: [ElSacho/MVCS](https://github.com/ElSacho/MVCS) @ 9e9ec51 |
+| MVCS multi-norm, free q | `mvcs_multi_free` | the same with free exponents | authors' code: [ElSacho/MVCS](https://github.com/ElSacho/MVCS) @ 9e9ec51 |
+| PBS | `pbs` | pullback of a Euclidean ball through a conditional neural optimal-transport map | paper: Kondratyev et al., arXiv:2509.25444, 2025 |
+| GCQR | `gcqr` | the image of a ball under a learned conditional vector quantile (PICNN potential), enlarged by a signed boundary distance | paper: Conrad et al., ICML 2026 |
+| GRCP | `grcp` | sublevel set of the norm of a kernel-weighted spatial rank | paper: Conrad et al., ICML 2026 |
+| OT-CP | `otcp` | sublevel set of the norm of a global optimal-transport (Monge-Kantorovich) rank | authors' code: [gauthierthurin/OTCP](https://github.com/gauthierthurin/OTCP) @ a0a991f |
+| OT-CP+ | `otcp_plus` | the same with ranks computed among the k nearest calibration inputs | authors' code: [gauthierthurin/OTCP](https://github.com/gauthierthurin/OTCP) @ a0a991f |
+| CONTRA | `contra` | the image of a latent ball under a conditional normalizing flow of the residual | paper: Fang et al., ICLR 2025 (residual variant, Sec. 3.4) |
+| JAPAN | `japan` | highest-density region of a conditional normalizing flow of the residual | paper: English and Lippert, ICLR 2026 |
 
-The two multi-norm variants run the MVCS authors' own code. Fetch it once with
-`bash scripts/get_mvcs.sh`, which clones their public repository at a fixed commit into
-`third_party/`.
+**Code source.** "authors' code" means the method runs the authors' public repository, fetched at the
+commit the experiments used with `bash scripts/get_mvcs.sh` or `bash scripts/get_otcp.sh` (into
+`third_party/`, not part of this repository). "paper" means the method is implemented in this repository
+from the cited paper. The baselines live in `baselines/` (one module per method family; the two simplest,
+Abs. Res. and LW-SC, are a few lines in `coconet/pipeline.py`), CoCoNet itself in `coconet/`, and
+`coconet/pipeline.py` has one `run_<method>` function per method. None of the extended-comparison regions
+is convex in general.
+
+```bash
+python run.py --dataset enb --method gcqr --seeds 0
+python run.py --dataset enb --method grcp --seeds 0
+python run.py --dataset enb --method otcp --seeds 0
+python run.py --dataset enb --method otcp_plus --seeds 0
+python run.py --dataset enb --method contra --seeds 0
+python run.py --dataset enb --method japan --seeds 0
+```
 
 </details>
 
@@ -85,6 +105,7 @@ The two multi-norm variants run the MVCS authors' own code. Fetch it once with
 ```bash
 pip install -r requirements.txt
 bash scripts/get_mvcs.sh        # only for mvcs_multi / mvcs_multi_free
+bash scripts/get_otcp.sh        # only for otcp / otcp_plus
 ```
 
 Python 3.13. The reported numbers were produced with torch 2.7.1+cu126, numpy 2.3.1,
@@ -98,10 +119,10 @@ give, and writes one folder per seed with its `row.json`.
 
 ```bash
 # real data: results/<dataset>/<method>/seed<S>/row.json
-python run.py --dataset enb --method icnn                     # seeds 0-4
+python run.py --dataset enb --method icnn                     # seeds 0-9
 python run.py --dataset enb --method spline --seeds 0 1
 python run.py --dataset enb --method spline_l1 --seeds 0 1
-python run.py --dataset concrete --method locally_weighted    # univariate baseline
+python run.py --dataset concrete --method locally_weighted --seeds 0 1 2 3 4   # univariate baseline
 
 # synthetic shapes: results_synthetic/<shape>/<method>/seed<S>/row.json
 python synthetic.py --shape triangle --method icnn            # seeds 42-46
@@ -162,7 +183,7 @@ python run.py --dataset <key> --method <method>
 ```
 
 Multivariate datasets take `absolute_residual`, `empirical_copula`, `global_ellipsoid`,
-`local_ellipsoid`, `mvcs`, `spline`, `spline_l1`, `icnn` and the four extended methods. Univariate datasets
+`local_ellipsoid`, `mvcs`, `spline`, `spline_l1`, `icnn` and the ten extended methods. Univariate datasets
 take `absolute_residual`, `locally_weighted`, `mvcs`, `spline` and `icnn`.
 
 > **End to end.** Each run fits the MLP point predictor of the (dataset, seed) and, for `icnn`
@@ -177,11 +198,15 @@ take `absolute_residual`, `locally_weighted`, `mvcs`, `spline` and `icnn`.
 > ICNN uses (per test point, groups of 30 points, 2<sup>15</sup> directions, doubling until the
 > size changes by less than 0.1%), as in the reported results. `--volume closed_form` reports each
 > baseline's closed-form volume instead. PBS always reports its own change-of-variables volume,
-> and univariate intervals are exact.
+> and univariate intervals are exact. GCQR, GRCP, OT-CP, OT-CP+, CONTRA and JAPAN report the volume
+> estimator of their own paper (see the config). A Monte Carlo volume with fewer than 100 draws inside
+> the region is recorded with status `not_measurable`; `unbounded: true` marks an OT-CP region that is
+> unbounded (its volume in the sampling box is then a lower bound) and a GRCP region that still reaches
+> the edge of its sampling ball.
 
 ## Reproducibility
 
-The CoCoNet<sub>ICNN</sub> results were produced on a Quadro RTX 6000.
+The CoCoNet<sub>ICNN</sub> results and the JAPAN volumes were produced on a Quadro RTX 6000; everything else on the CPU with 4 threads (GCQR / GRCP with 8).
 
 ## Protocol
 
@@ -205,6 +230,11 @@ All settings live in `configs/experiment.yaml`; the datasets are defined in `con
 | **MVCS** | the authors' hyperparameter grid (60 candidates, selected by validation objective); q ≥ 1 (`mvcs`) or q = max(\|q\|, 0.1) (`mvcs_free`) |
 | **Multi-norm MVCS** | the authors' code and defaults with two splits; the convex variant projects every exponent onto q ≥ 1 after each step |
 | **PBS** | the five network configurations in the config; the one with the smallest validation coverage error of its plug-in sets is kept |
+| **GCQR** | six PICNN configurations (the paper's sizes × two learning rates), the lowest validation geometric-quantile loss is kept; ball Monte Carlo volume on 300 test points |
+| **GRCP** | Gaussian-kernel bandwidth from five multiples of the median input distance, the smallest validation volume among coverage-admissible ones |
+| **OT-CP, OT-CP+** | the authors' code; calibration data D<sub>score</sub> ∪ D<sub>cal</sub>; k = n/10 (≤ 1500 rows) or √n neighbours; the authors' box Monte Carlo repeated to ≥ 100 hits |
+| **CONTRA** | RealNVP {6, 8, 10} layers × {256, 512} units, early stopping on validation NLL, the most Gaussian validation latents kept; the paper's change-of-variables volume |
+| **JAPAN** | RealNVP 9 layers × 512 units, early stopping on validation NLL; the paper's importance-sampling volume |
 | **Ellipsoids, copula, LW-SC** | the settings listed in the config |
 
 ## Datasets
@@ -287,9 +317,22 @@ mu, alpha, homo, lumo, r2, zpve, Cv, U0 (then gap, U, H, G, unused).
 │   ├── tuning.py            per-(dataset, seed) tuning of the learned scores
 │   ├── models/              icnn.py, spline.py (the scores; spline.py has the ℓ∞ and ℓ1 aggregations), mlp.py, volume_estimator.py
 │   ├── training/            loss, loss-weight grid search, training loop, checkpoint selection
-│   ├── conformal/           calibration, ellipsoids, empirical copula, MVCS (single and multi-norm), PBS
+│   ├── conformal/           split-conformal calibration
 │   └── data/                loaders, preprocessing, splits, synthetic shapes
+├── baselines/               the baselines, one module per method family:
+│   ├── ellipsoid.py         G-Ellip. and L-Ellip.
+│   ├── empirical_copula.py  Emp. Cop.
+│   ├── mvcs.py              MVCS and MVCS free q
+│   ├── train_mvcs.py        their training loop
+│   ├── mvcs_multi.py        multi-norm MVCS (wraps the authors' code in third_party/MVCS)
+│   ├── pbs.py               PBS
+│   ├── gcqr.py              GCQR and GRCP
+│   ├── otcp.py              OT-CP and OT-CP+ (wraps the authors' code in third_party/OTCP)
+│   ├── contra.py            CONTRA, and the conditional RealNVP flow JAPAN shares
+│   └── japan.py             JAPAN
+├── third_party/             the authors' code fetched by the two scripts below (not tracked)
 ├── scripts/get_mvcs.sh      fetches the MVCS authors' code used by the multi-norm baselines
+├── scripts/get_otcp.sh      fetches the OT-CP authors' code
 └── data/raw/                raw dataset files
 ```
 

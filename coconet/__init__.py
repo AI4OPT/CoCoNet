@@ -1,1 +1,1 @@
-"""Learned convex conformity scores for multivariate conformal prediction, and the baselines."""
+"""Learned convex conformity scores for multivariate conformal prediction (the baselines are in baselines/)."""

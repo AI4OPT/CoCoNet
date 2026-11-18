@@ -1,4 +1,7 @@
-"""Empirical-copula conformal prediction: an axis-aligned box with half-widths q_j sigma_j(x).
+"""Reference: S. Messoudi, S. Destercke and S. Rousseau, "Copula-based conformal prediction for multi-target
+regression", Pattern Recognition, 2021. Implemented from the paper (empirical copula only).
+
+Empirical-copula conformal prediction: an axis-aligned box with half-widths q_j sigma_j(x).
 
 sigma_j(x) = exp(mu_j(x)) + beta, with mu an MLP fitted to log|r_j| on the training split. The
 per-target thresholds q_j are read off the empirical copula of the normalized calibration scores

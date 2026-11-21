@@ -6,12 +6,17 @@ Multivariate Quantiles", ICML 2026), implemented from the paper.
 
 GCQR. A partially input-convex potential psi(x, u) + mu/2 ||u||^2 gives the vector quantile
 Q(x, u) = grad_u psi(x, u), trained with the geometric-quantile loss ||z - q|| - ||z|| - <u, q>,
-U uniform in the unit ball. The score is the signed distance of r to the boundary of the base region
+U uniform in the unit ball, with n_u indices U per observation in every training step (the paper's
+implementation uses 128). The score is the signed distance of r to the boundary of the base region
 Q(x, (1 - alpha) B), found by a search on the sphere (best of M candidates, then 30 Adam steps at lr
-0.05); the inside test is a projected search in the ball. Volume: the ball Monte Carlo of App. L.2.
+0.05); the inside test is a projected search in the ball. Volume: the ball Monte Carlo of App. L.2, or
+radial_volume where that Monte Carlo has no hits.
 
 GRCP. Kernel-weighted spatial rank R(x, z) = sum_j w_j(x) (z - Z_j) / ||z - Z_j||, score ||R(x, r)||.
-Volume: Monte Carlo in a ball around the weighted mean, grown until its outer shell holds no member.
+Volume: radial_volume around the weighted mean.
+
+Both methods work on whitened residuals (the transformation-retransformation step of the paper's App. H);
+see run_gcqr / run_grcp in coconet/pipeline.py.
 """
 
 import math
@@ -88,8 +93,10 @@ def gq_loss(model, x, z, u):
     return ((z - q).norm(dim=1) - z.norm(dim=1) - (u * q).sum(1)).mean()
 
 
-def train(x_tr, z_tr, x_va, z_va, hidden, layers, lr, mu, epochs, batch, patience, seed):
-    """Adam on the geometric-quantile loss; the epoch with the lowest validation loss is kept."""
+def train(x_tr, z_tr, x_va, z_va, hidden, layers, lr, mu, epochs, batch, patience, seed, n_u=1, n_u_val=1,
+          device="cpu"):
+    """Adam on the geometric-quantile loss; the epoch with the lowest validation loss is kept.
+    n_u / n_u_val: quantile indices U drawn per observation in a training step / on the validation split."""
     torch.manual_seed(seed)
     g = torch.Generator().manual_seed(seed)
     X, Z = torch.as_tensor(x_tr, dtype=torch.float32), torch.as_tensor(z_tr, dtype=torch.float32)
@@ -98,21 +105,27 @@ def train(x_tr, z_tr, x_va, z_va, hidden, layers, lr, mu, epochs, batch, patienc
     m = PICNN(X.shape[1], d, hidden, layers, mu)
     m.train()
     m.potential(X[:min(len(X), 1024)], unif_ball(min(len(X), 1024), d, g))      # ActNorm initialisation
+    m.to(device)
+    X, Z = X.to(device), Z.to(device)
     opt = torch.optim.Adam(m.parameters(), lr=lr)
-    Uv = unif_ball(len(Xv), d, torch.Generator().manual_seed(seed + 1))
+    Xv, Zv = Xv.repeat_interleave(n_u_val, 0), Zv.repeat_interleave(n_u_val, 0)
+    Uv = unif_ball(len(Xv), d, torch.Generator().manual_seed(seed + 1))          # fixed validation indices
+    Xv, Zv, Uv = Xv.to(device), Zv.to(device), Uv.to(device)
+    chunk = 2048 if n_u_val == 1 else 16384
     best, best_state, bad = float("inf"), None, 0
     for ep in range(epochs):
         m.train()
         perm = torch.randperm(len(X), generator=g)
         for i in range(0, len(X), batch):
-            idx = perm[i:i + batch]
-            loss = gq_loss(m, X[idx], Z[idx], unif_ball(len(idx), d, g))
+            idx = perm[i:i + batch].to(device)
+            xb, zb = X[idx].repeat_interleave(n_u, 0), Z[idx].repeat_interleave(n_u, 0)
+            loss = gq_loss(m, xb, zb, unif_ball(len(xb), d, g).to(device))
             opt.zero_grad()
             loss.backward()
             opt.step()
         m.eval()
-        vl = float(sum(gq_loss(m, Xv[i:i + 2048], Zv[i:i + 2048], Uv[i:i + 2048]).detach() * len(Xv[i:i + 2048])
-                       for i in range(0, len(Xv), 2048)) / len(Xv))
+        vl = float(sum(gq_loss(m, Xv[i:i + chunk], Zv[i:i + chunk], Uv[i:i + chunk]).detach() * len(Xv[i:i + chunk])
+                       for i in range(0, len(Xv), chunk)) / len(Xv))
         if vl < best - 1e-6:
             best, bad = vl, 0
             best_state = {k: v.detach().clone() for k, v in m.state_dict().items()}
@@ -121,6 +134,7 @@ def train(x_tr, z_tr, x_va, z_va, hidden, layers, lr, mu, epochs, batch, patienc
         if bad >= patience:
             break
     m.load_state_dict(best_state)
+    m.to("cpu")
     m.eval()
     return m, best, ep + 1
 
@@ -133,6 +147,7 @@ def _search(model, x, y, r0, ball, M, steps, lr, gen):
     else:
         cand = torch.randn(M, d, generator=gen)
         cand = r0 * cand / cand.norm(dim=1, keepdim=True)
+    cand = cand.to(y.device)                       # draws come from the cpu generator on every device
     xs = x.repeat_interleave(M, 0)
     us = cand.repeat(B, 1)
     with torch.no_grad():
@@ -156,39 +171,90 @@ def _search(model, x, y, r0, ball, M, steps, lr, gen):
         return torch.minimum(dd, dist.min(1).values), u.detach()
 
 
-def scores(model, x, y, r0, M=1024, steps=30, lr=0.05, batch=128, seed=0, eps=1e-3):
+def scores(model, x, y, r0, M=1024, steps=30, lr=0.05, batch=128, seed=0, eps=1e-3, device="cpu"):
     """Signed distance to the boundary of Q(x, r0 B): positive outside, negative inside."""
     gen = torch.Generator().manual_seed(seed)
-    X, Y = torch.as_tensor(np.asarray(x), dtype=torch.float32), torch.as_tensor(np.asarray(y), dtype=torch.float32)
+    model.to(device)
+    X = torch.as_tensor(np.asarray(x), dtype=torch.float32).to(device)
+    Y = torch.as_tensor(np.asarray(y), dtype=torch.float32).to(device)
     out = []
     for i in range(0, len(X), batch):
         xb, yb = X[i:i + batch], Y[i:i + batch]
         dbd, _ = _search(model, xb, yb, r0, False, M, steps, lr, gen)
         _, us = _search(model, xb, yb, r0, True, M, steps, lr, gen)
         inside = us.norm(dim=1) < r0 - eps
-        out.append(torch.where(inside, -dbd, dbd).numpy())
+        out.append(torch.where(inside, -dbd, dbd).cpu().numpy())
     return np.concatenate(out).astype(float)
 
 
-def volume(model, x_row, q, r0, d, N=2048, M_b=1024, seed=0):
+def volume(model, x_row, q, r0, d, N=2048, M_b=1024, seed=0, device="cpu", batch=128):
     """Ball Monte Carlo of App. L.2 at one x: centroid and largest radius of M_b boundary points, plus |q|,
     times the margin 1 + 0.1 log(d + 1) / log 16. Returns (volume, fraction of the N draws inside)."""
     gen = torch.Generator().manual_seed(seed)
+    model.to(device)
     X = torch.as_tensor(np.asarray(x_row, dtype=np.float32).reshape(1, -1))
     s = torch.randn(M_b, d, generator=gen)
     s = r0 * s / s.norm(dim=1, keepdim=True)
     with torch.no_grad():
-        B = model.Q(X.repeat(M_b, 1), s)
+        B = model.Q(X.repeat(M_b, 1).to(device), s.to(device)).cpu()
     c = B.mean(0)
     rh = float((B - c).norm(dim=1).max()) + abs(q)
     gam = 1.0 + 0.1 * math.log(d + 1) / math.log(16.0)
     xi = torch.randn(N, d, generator=gen)
     xi = xi / xi.norm(dim=1, keepdim=True)
     Y = c + gam * rh * xi * torch.rand(N, 1, generator=gen) ** (1.0 / d)
-    A = scores(model, np.repeat(np.asarray(x_row).reshape(1, -1), N, 0), Y.numpy(), r0, seed=seed)
+    A = scores(model, np.repeat(np.asarray(x_row).reshape(1, -1), N, 0), Y.numpy(), r0, seed=seed, device=device,
+               batch=batch)
     frac = float(np.mean(A <= q))
     logvol = 0.5 * d * math.log(math.pi) - math.lgamma(d / 2 + 1) + d * math.log(gam * rh)
     return frac * math.exp(logvol), frac
+
+
+def radial_volume(inside, c, L, n_dir, seed, n_grid, n_bisect):
+    """Volume of {y : inside(y)} in polar coordinates around c: along each direction L u (u uniform on
+    the sphere) the membership is scanned at t = 0 and n_grid radii from 1e-3 to 1e3, and every in/out
+    switch is refined by bisection. Volume = |det L| V_d mean_u sum (+-t^d) over the switches, so the
+    region need not be star-shaped. Returns (volume, contained); contained is False when some ray is
+    still inside at the largest radius (the region is then treated as unbounded)."""
+    gen = np.random.default_rng(seed)
+    d = len(c)
+    U = gen.standard_normal((n_dir, d))
+    U /= np.linalg.norm(U, axis=1, keepdims=True)
+    D = U @ np.asarray(L).T
+    t = np.concatenate([[0.0], np.geomspace(1e-3, 1e3, n_grid)])
+    I = inside((c[None, None, :] + t[None, :, None] * D[:, None, :]).reshape(-1, d)).reshape(n_dir, len(t))
+    contained = not bool(I[:, -1].any())
+    k, j = np.nonzero(I[:, 1:] != I[:, :-1])          # ray k switches between t[j] and t[j + 1]
+    lo, hi, s0 = t[j].copy(), t[j + 1].copy(), I[k, j]
+    for _ in range(n_bisect if len(k) else 0):
+        mid = 0.5 * (lo + hi)
+        same = inside(c + mid[:, None] * D[k]) == s0
+        lo, hi = np.where(same, mid, lo), np.where(same, hi, mid)
+    tc = 0.5 * (lo + hi)
+    tot = np.zeros(n_dir)
+    np.add.at(tot, k, np.where(s0, tc ** d, -(tc ** d)))   # leaving adds +t^d, entering adds -t^d
+    log_v = 0.5 * d * math.log(math.pi) - math.lgamma(d / 2 + 1) + float(np.linalg.slogdet(np.asarray(L))[1])
+    return math.exp(log_v) * float(tot.mean()), contained
+
+
+def volume_radial(model, x_row, q, r0, d, L, n_dir=128, seed=0, device="cpu", batch=512):
+    """GCQR region at one x measured by radial_volume around the centre of the base region (the mean of
+    Q(x, u) over 1024 draws on ||u|| = r0, as in volume). Returns (volume, contained)."""
+    gen = torch.Generator().manual_seed(seed)
+    model.to(device)
+    X = torch.as_tensor(np.asarray(x_row, dtype=np.float32).reshape(1, -1))
+    s = torch.randn(1024, d, generator=gen)
+    s = r0 * s / s.norm(dim=1, keepdim=True)
+    with torch.no_grad():
+        c = model.Q(X.repeat(1024, 1).to(device), s.to(device)).cpu().mean(0).numpy().astype(float)
+    xr = np.asarray(x_row).reshape(1, -1)
+
+    def inside(Y):
+        if len(Y) == 0:
+            return np.zeros(0, dtype=bool)
+        return scores(model, np.repeat(xr, len(Y), 0), Y, r0, seed=seed, device=device, batch=batch) <= q
+
+    return radial_volume(inside, c, L, n_dir, seed, n_grid=64, n_bisect=10)
 
 
 class KernelRank:
@@ -236,6 +302,29 @@ class KernelRank:
             R *= 1.6
         logvol = 0.5 * d * math.log(math.pi) - math.lgamma(d / 2 + 1) + d * math.log(R)
         return float(inside.mean() * math.exp(logvol)), float(inside.mean()), edge
+
+    def volume_radial(self, x_row, q, L, n_dir=512, seed=0):
+        """radial_volume around the kernel-weighted mean residual. Only the neighbours that carry all but
+        1e-10 of the kernel weight enter the membership test. Returns (volume, contained)."""
+        w = self.weights(np.asarray(x_row).reshape(1, -1)).numpy().ravel()
+        order = np.argsort(w)[::-1]
+        keep = order[:int(np.searchsorted(np.cumsum(w[order]), 1.0 - 1e-10)) + 1]
+        Zk = self.Z[torch.as_tensor(keep.copy())]
+        Wk = torch.as_tensor(w[keep] / w[keep].sum(), dtype=torch.float64)[None]
+        c = (Wk @ Zk).numpy().ravel()
+
+        def inside(Y):
+            if len(Y) == 0:
+                return np.zeros(0, dtype=bool)
+            z = torch.as_tensor(Y, dtype=torch.float64)
+            out = []
+            for i in range(0, len(z), 512):
+                diff = z[i:i + 512, None, :] - Zk[None]
+                unit = diff / diff.norm(dim=2, keepdim=True).clamp_min(1e-12)
+                out.append(torch.einsum("bn,bnd->bd", Wk.expand(len(diff), -1), unit).norm(dim=1))
+            return torch.cat(out).numpy() <= q
+
+        return radial_volume(inside, c, L, n_dir, seed, n_grid=96, n_bisect=12)
 
 
 def median_distance(x):

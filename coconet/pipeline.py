@@ -31,6 +31,7 @@ from coconet.models.spline import SplineScore, compute_knots
 from coconet.models.volume_estimator import Gauge, estimate_log_volumes, log_volume_converged, pick_budget
 from coconet.training.lambda_search import search_lambdas
 from baselines.train_mvcs import MvcsConfig, train_mvcs
+from baselines.mvcs_joint import MvcsJointConfig, train_mvcs_joint
 from coconet.training.train_point import PointTrainConfig, train_mlp
 from coconet.training.train_score import TrainSettings
 from coconet.utils import read_json, residual_sha, set_seed, sha256_file
@@ -39,11 +40,11 @@ REPO = Path(__file__).resolve().parents[1]
 RAW_DIR = REPO / "data" / "raw"
 
 MULTIVARIATE_METHODS = ("absolute_residual", "empirical_copula", "global_ellipsoid", "local_ellipsoid",
-                        "mvcs", "spline", "spline_l1", "icnn")
+                        "mvcs", "spline", "spline_l1", "spline_lp", "icnn")
 UNIVARIATE_METHODS = ("absolute_residual", "locally_weighted", "mvcs", "spline", "icnn")
 # further baselines of the extended multivariate comparison
-EXTRA_METHODS = ("mvcs_free", "mvcs_multi", "mvcs_multi_free", "pbs", "gcqr", "grcp", "otcp", "otcp_plus", "contra",
-                 "japan")
+EXTRA_METHODS = ("mvcs_free", "mvcs_learned_center", "mvcs_multi", "mvcs_multi_free", "pbs", "gcqr", "grcp", "otcp",
+                 "otcp_plus", "contra", "japan")
 ALL_METHODS = MULTIVARIATE_METHODS + EXTRA_METHODS + ("locally_weighted",)
 
 
@@ -78,6 +79,9 @@ class Data:
     residual_sha: str          # hash of the test residuals: same value = same data and predictor
     max_rows: int
     point_predictor_file: str = ""
+    y_score: np.ndarray = None  # standardized responses of the same rows (used only by mvcs_learned_center,
+    y_val: np.ndarray = None    # which learns its own centre)
+    y_cal: np.ndarray = None
 
 
 def load_point_predictor(path):
@@ -158,7 +162,8 @@ def prepare_data(dataset, seed, cfg, datasets_cfg, point_predictor_dir=None):
                 Xp["cal"], r["cal"], Xp["test"], r["test"],
                 np.asarray(pre.target_std, dtype=float).reshape(-1), point_model,
                 len(Xp["pred"]), len(Xp["score"]), len(Xp["cal"]), len(Xp["test"]),
-                fingerprint, r_sha, max_rows, predictor_file)
+                fingerprint, r_sha, max_rows, predictor_file,
+                yp["score"][train_idx], yp["score"][val_idx], yp["cal"])
 
 
 # ------------------------------------------------------------------------------------------
@@ -248,14 +253,48 @@ def run_empirical_copula(data, cfg, alpha):
                   gauge=box_gauge(model.half_widths(data.x_test)))
 
 
+def tune_local_ellipsoid(data, cfg, alpha):
+    """Choose (neighbor_fraction, local_weight) on D_score alone, with the selection rule of the learned
+    scores. The training part of D_score is split again (score_val, seed 0): each candidate is fitted on
+    the rest, calibrated on one half of the held-out part and evaluated on the other half. Among the
+    candidates whose coverage is at least 1 - alpha - coverage_tolerance, the smallest log mean volume
+    wins; if none qualifies, the smallest coverage gap wins."""
+    e = cfg["ellipsoid"]
+    fit_idx, held = train_val_split(len(data.x_score), cfg["split"]["score_val"], seed=0)
+    cal_local, ev_local = train_val_split(len(held), 0.5, seed=0)
+    cal_idx, ev_idx = held[cal_local], held[ev_local]
+    target, floor = 1.0 - alpha, 1.0 - alpha - float(cfg["score_learning"]["coverage_tolerance"])
+    best_key, best, candidates = None, None, []
+    for nf in e["neighbor_fraction_grid"]:
+        for lw in e["local_weight_grid"]:
+            m = LocalEllipsoid(data.d, e["covariance_ridge"], lw, nf).fit(data.x_score[fit_idx], data.r_score[fit_idx])
+            q = conformal_threshold(m.score(data.x_score[cal_idx], data.r_score[cal_idx]), alpha)
+            cov = float(np.mean(m.score(data.x_score[ev_idx], data.r_score[ev_idx]) <= q))
+            lv = np.asarray(m.log_volume(data.x_score[ev_idx], q), dtype=float)
+            lv = lv[np.isfinite(lv)]
+            log_mean_v = float(np.logaddexp.reduce(lv) - np.log(lv.size)) if lv.size else float("inf")
+            ok, gap = cov >= floor, abs(cov - target)
+            key = (0, log_mean_v, gap) if ok else (1, gap, log_mean_v)
+            cand = {"neighbor_fraction": float(nf), "local_weight": float(lw), "validation_coverage": cov,
+                    "validation_log_mean_volume": log_mean_v, "admissible": bool(ok)}
+            candidates.append(cand)
+            if best_key is None or key < best_key:
+                best_key, best = key, cand
+    return best, candidates
+
+
 def run_ellipsoid(method, data, cfg, alpha):
     e = cfg["ellipsoid"]
     t0 = time.time()
+    tuning = {}
     if method == "global_ellipsoid":
         model = GlobalEllipsoid(data.d, e["covariance_ridge"])
     else:
-        model = LocalEllipsoid(data.d, e["covariance_ridge"], e["local_weight"], e["neighbor_fraction"])
-    model.fit(data.x_score, data.r_score)
+        best, candidates = tune_local_ellipsoid(data, cfg, alpha)
+        tuning = {"neighbor_fraction": best["neighbor_fraction"], "local_weight": best["local_weight"],
+                  "tuning_candidates": candidates}
+        model = LocalEllipsoid(data.d, e["covariance_ridge"], best["local_weight"], best["neighbor_fraction"])
+    model.fit(data.x_score, data.r_score)          # the chosen setting is refitted on all of D_score's training part
     train_seconds = time.time() - t0
     q = conformal_threshold(model.score(data.x_cal, data.r_cal), alpha)
 
@@ -271,7 +310,7 @@ def run_ellipsoid(method, data, cfg, alpha):
     return Fitted(method, q, model, volume=lambda x: model.volume(x, q),
                   contains=lambda x, r: model.score(x, r) <= q,
                   train_seconds=train_seconds, n_params=model.n_params(),
-                  extra={"num_neighbors": model.k} if method == "local_ellipsoid" else {}, gauge=gauge)
+                  extra={"num_neighbors": model.k, **tuning} if method == "local_ellipsoid" else {}, gauge=gauge)
 
 
 def run_mvcs(data, cfg, alpha, seed, convex=True):
@@ -311,6 +350,60 @@ def run_mvcs(data, cfg, alpha, seed, convex=True):
 
     return Fitted("mvcs" if convex else "mvcs_free", q, score, volume=lambda x: score.volume(x, q),
                   contains=lambda x, r: score.contains(x, r, q),
+                  train_seconds=time.time() - t0, n_params=score.n_params(), selected_epoch=epoch,
+                  extra={"learned_p": score.p, "tuned": cand, "validation_objective": objective,
+                         "tuning_candidates": candidates},
+                  history=history, gauge=gauge)
+
+
+def run_mvcs_learned_center(data, cfg, alpha, seed):
+    """MVCS with its own centre network, trained in the paper's three stages on the standardized responses y
+    (not on the residuals of F). Every grid candidate is trained on D_score and scored by its validation
+    objective; the best one is the reported model."""
+    m = cfg["mvcs_learned_center"]
+    g = m["grid"]
+    n = max(len(data.x_score), 1)
+    t0 = time.time()
+    best, candidates = None, []
+    grid = itertools.product(g["hidden_dim"], g["n_layers"], g["center_learning_rate"], g["matrix_learning_rate"],
+                             g["batch_size"], g["p_learning_rate"])
+    for hd, nl, clr, mlr, bs, plr in grid:
+        cand = {"hidden_dim": int(hd), "n_layers": int(nl), "center_learning_rate": float(clr),
+                "matrix_learning_rate": float(mlr), "batch_size": int(bs), "p_learning_rate": float(plr)}
+        c = MvcsJointConfig(output_dim=data.d, alpha=alpha, hidden_dim=int(hd), n_layers=int(nl), ridge=m["ridge"],
+                            p_init=m["p_init"], p_min=m["p_min"], matrix_learning_rate=float(mlr),
+                            p_learning_rate=float(plr),
+                            center_pretrain_learning_rate=m["center_pretrain_learning_rate"],
+                            center_learning_rate=float(clr), batch_size=int(min(bs, n)),
+                            stage1_epochs=m["stage1_epochs"], stage2_epochs=m["stage2_epochs"],
+                            stage3_epochs=m["stage3_epochs"], patience=m["patience"],
+                            grad_clip_norm=m["grad_clip_norm"],
+                            nonfinite_batch_tolerance=m["nonfinite_batch_tolerance"], seed=seed)
+        try:
+            score, epoch, objective, history = train_mvcs_joint(data.x_score, data.y_score, data.x_val, data.y_val, c)
+        except Exception as exc:
+            candidates.append({**cand, "validation_objective": float("nan"), "error": repr(exc)[:200]})
+            continue
+        candidates.append({**cand, "validation_objective": objective})
+        if np.isfinite(objective) and (best is None or objective < best[0]):
+            best = (objective, cand, score, epoch, history)
+    if best is None:
+        raise RuntimeError("mvcs_learned_center: no grid candidate reached a finite validation objective")
+    objective, cand, score, epoch, history = best
+    print(f"mvcs_learned_center selected {cand} (validation objective {objective:.6g})")
+    q = conformal_threshold(score.score(data.x_cal, data.y_cal), alpha)
+
+    def responses(x, r):            # y = F(x) + r, for the (x, r) pairs evaluate() passes
+        with torch.no_grad():
+            f = data.point_model(_t(x)).numpy().reshape(len(x), data.d)
+        return np.asarray(r, dtype=float) + f
+
+    def gauge(device):              # residuals around the model's own centre f_theta(x)
+        net = score.model.to(device)
+        return (lambda xt, rt: net.scores(xt, rt)), _t(data.x_test).to(device), q
+
+    return Fitted("mvcs_learned_center", q, score, volume=lambda x: score.volume(x, q),
+                  contains=lambda x, r: score.contains(x, responses(x, r), q),
                   train_seconds=time.time() - t0, n_params=score.n_params(), selected_epoch=epoch,
                   extra={"learned_p": score.p, "tuned": cand, "validation_objective": objective,
                          "tuning_candidates": candidates},
@@ -377,44 +470,81 @@ def _f64(*arrays):
     return [np.asarray(a, dtype=float) for a in arrays]
 
 
-def run_gcqr(data, cfg, alpha, seed):
-    """GCQR: every configuration is trained on D_score; the one with the lowest validation
-    geometric-quantile loss is kept. Volume by the paper's ball Monte Carlo on a fixed subset of test points."""
+def _whitening(r):
+    """Transformation-retransformation (App. H of the GCQR/GRCP paper) with the global covariance of the
+    D_score residuals: residuals are multiplied by S = Sigma^-1/2, and volumes measured in the whitened
+    space are multiplied by det Sigma^1/2. Returns (S, det Sigma^1/2)."""
+    ev, U = np.linalg.eigh(np.cov(r.T))
+    return (U / np.sqrt(ev)) @ U.T, float(np.exp(0.5 * np.log(ev).sum()))
+
+
+def run_gcqr(data, cfg, alpha, seed, device="cpu"):
+    """GCQR on whitened residuals: every configuration is trained on D_score with n_u quantile indices per
+    observation; the one with the lowest validation geometric-quantile loss is kept. Volume by the paper's
+    ball Monte Carlo on a fixed subset of test points; radial volumes instead when d >= radial_from_dim or
+    the ball Monte Carlo has no hits at some test point."""
     c = cfg["gcqr"]
     r0, d = 1.0 - alpha, data.d
     xs, rs, xv, rv, xc, rc = _f64(data.x_score, data.r_score, data.x_val, data.r_val, data.x_cal, data.r_cal)
+    S, jac = _whitening(rs)
+    rs, rv, rc = rs @ S, rv @ S, rc @ S
+    batch = 512 if device == "cuda" else 128            # boundary-search batch
     t0 = time.time()
     fits = []
     for hidden, layers, lr in c["configurations"]:
         model, val_loss, epochs = gcqr.train(xs, rs, xv, rv, int(hidden), int(layers), float(lr), float(c["mu"]),
-                                             int(c["max_epochs"]), int(c["batch_size"]), int(c["patience"]), seed)
+                                             int(c["max_epochs"]), int(c["batch_size"]), int(c["patience"]), seed,
+                                             int(c["quantile_indices_train"]), int(c["quantile_indices_val"]), device)
         print(f"gcqr hidden={hidden} layers={layers} lr={lr}: validation loss {val_loss:.5f} ({epochs} epochs)")
         fits.append((val_loss, [int(hidden), int(layers), float(lr)], model))
     val_loss, chosen, model = min(fits, key=lambda f: f[0])
     train_seconds = time.time() - t0
-    q = conformal_threshold(gcqr.scores(model, xc, rc, r0, seed=seed), alpha)
-    n_draws = int(c["volume_draws"])
+    q = conformal_threshold(gcqr.scores(model, xc, rc, r0, seed=seed, device=device, batch=batch), alpha)
+    L = np.linalg.cholesky(np.cov(rs.T))
 
     def volume(x):
         x = np.asarray(x, dtype=float)
         rows = np.random.default_rng(seed).choice(len(x), size=min(len(x), int(c["volume_points"])), replace=False)
-        out = [gcqr.volume(model, x[i], q, r0, d, N=n_draws, seed=seed + 2 + k) for k, i in enumerate(rows)]
-        hits = sum(frac * n_draws for _, frac in out)
-        volume.certificate = {"volume_points": len(rows), "volume_mc_hits": hits,
-                              "volume_measurable": bool(hits >= c["min_hits"])}
-        return np.array([v for v, _ in out])
+        radial = d >= int(c["radial_from_dim"])
+        if not radial:
+            out = [gcqr.volume(model, x[i], q, r0, d, N=int(c["volume_draws"]), seed=seed + 2 + k, device=device,
+                               batch=batch) for k, i in enumerate(rows)]
+            radial = any(frac == 0 for _, frac in out)
+            if radial:
+                print(f"gcqr: ball Monte Carlo has no hits at {sum(f == 0 for _, f in out)}/{len(out)} points "
+                      "-> radial volumes")
+        if radial:
+            out = [gcqr.volume_radial(model, x[i], q, r0, d, L, int(c["radial_directions"]), seed + 2 + k, device,
+                                      batch) for k, i in enumerate(rows)]
+            v = np.array([vol if contained else np.inf for vol, contained in out])
+        else:
+            v = np.array([vol for vol, _ in out])
+        volume.certificate = {"volume_points": len(rows), "volume_estimator": "radial" if radial else "ball",
+                              "unbounded": bool(np.isinf(v).any())}
+        return v * jac
 
     return Fitted("gcqr", q, model, volume=volume,
-                  contains=lambda x, r: gcqr.scores(model, *_f64(x, r), r0, seed=seed + 1) <= q,
+                  contains=lambda x, r: gcqr.scores(model, _f64(x)[0], _f64(r)[0] @ S, r0, seed=seed + 1,
+                                                    device=device, batch=batch) <= q,
                   train_seconds=train_seconds, n_params=sum(p.numel() for p in model.parameters()),
                   extra={"selected": chosen, "validation_loss": val_loss}, zero_volume_ok=True)
 
 
 def run_grcp(data, cfg, alpha, seed):
-    """GRCP: bandwidth h = c x median input distance. Each c is calibrated on one half of the validation
-    split; the coverage-admissible c with the smallest mean volume on the other half is kept."""
+    """GRCP on whitened residuals: bandwidth h = c x median input distance. Each c is calibrated on one half
+    of the validation split and the c with the smallest mean region size on the other half is kept.
+    Volumes are radial; an unbounded region has infinite size and is never selected."""
     c = cfg["grcp"]
     xs, rs, xv, rv, xc, rc = _f64(data.x_score, data.r_score, data.x_val, data.r_val, data.x_cal, data.r_cal)
+    S, jac = _whitening(rs)
+    rs, rv, rc = rs @ S, rv @ S, rc @ S
+    L = np.linalg.cholesky(np.cov(rs.T))
+    n_dir = int(c["radial_directions"])
+
+    def vol(K, x_row, q, sd):
+        v, contained = K.volume_radial(x_row, q, L, n_dir, sd)
+        return v if contained else np.inf
+
     t0 = time.time()
     xm = gcqr.median_distance(xs)
     perm = np.random.default_rng(seed).permutation(len(xv))
@@ -425,28 +555,23 @@ def run_grcp(data, cfg, alpha, seed):
         K = gcqr.KernelRank(xs, rs, factor * xm)
         qa = conformal_threshold(K.rank_norm(xv[va], rv[va]), alpha)
         cov = float(np.mean(K.rank_norm(xv[vb], rv[vb]) <= qa))
-        vol = float(np.mean([K.volume(xv[i], qa, N=int(c["selection_volume_draws"]), seed=int(i))[0] for i in vb_vol]))
-        print(f"grcp c={factor:g}: validation coverage {cov:.3f}, validation volume {vol:.4g}")
-        candidates.append({"bandwidth_factor": float(factor), "validation_coverage": cov, "validation_volume": vol})
-    admissible = [s for s in candidates if s["validation_coverage"] >= 1 - alpha - c["coverage_slack"]] or candidates
-    factor = min(admissible, key=lambda s: s["validation_volume"])["bandwidth_factor"]
+        v = float(np.mean([vol(K, xv[i], qa, int(i)) for i in vb_vol]))
+        print(f"grcp c={factor:g}: validation coverage {cov:.3f}, validation volume {v * jac:.4g}")
+        candidates.append({"bandwidth_factor": float(factor), "validation_coverage": cov, "validation_volume": v * jac})
+    factor = min(candidates, key=lambda s: s["validation_volume"])["bandwidth_factor"]
     K = gcqr.KernelRank(xs, rs, factor * xm)
     train_seconds = time.time() - t0
     q = conformal_threshold(K.rank_norm(xc, rc), alpha)
-    n_draws = int(c["volume_draws"])
 
     def volume(x):
         x = np.asarray(x, dtype=float)
         rows = np.random.default_rng(seed).choice(len(x), size=min(len(x), int(c["volume_points"])), replace=False)
-        out = [K.volume(x[i], q, N=n_draws, seed=int(i)) for i in rows]
-        hits = sum(frac * n_draws for _, frac, _ in out)
-        edge = float(np.mean([e for _, _, e in out]))
-        volume.certificate = {"volume_points": len(rows), "volume_mc_hits": hits,
-                              "volume_measurable": bool(hits >= c["min_hits"]), "volume_edge_fraction": edge,
-                              "unbounded": bool(edge > c["edge_fraction"])}
-        return np.array([v for v, _, _ in out])
+        v = np.array([vol(K, x[i], q, int(i)) for i in rows])
+        volume.certificate = {"volume_points": len(rows), "volume_estimator": "radial",
+                              "unbounded": bool(np.isinf(v).any())}
+        return v * jac
 
-    return Fitted("grcp", q, K, volume=volume, contains=lambda x, r: K.rank_norm(*_f64(x, r)) <= q,
+    return Fitted("grcp", q, K, volume=volume, contains=lambda x, r: K.rank_norm(_f64(x)[0], _f64(r)[0] @ S) <= q,
                   train_seconds=train_seconds, n_params=0,
                   extra={"bandwidth_factor": factor, "bandwidth": factor * xm, "tuning_candidates": candidates},
                   zero_volume_ok=True)
@@ -601,7 +726,7 @@ def build_spline(data, cfg, encoder_hidden_dims, num_knots, norm="inf"):
     knots = [compute_knots(data.r_score[:, j], num_knots) for j in range(data.d)]
     return SplineScore(data.input_dim, data.d, data.point_model, [k[0] for k in knots], [k[1] for k in knots],
                        encoder_hidden_dims=list(encoder_hidden_dims), minimum_slope=cfg["spline"]["minimum_slope"],
-                       norm=norm)
+                       norm=norm, **cfg["spline"]["learned_p"])
 
 
 def fit_learned_score(build, data, cfg, settings, device):
@@ -623,14 +748,18 @@ def fit_learned_score(build, data, cfg, settings, device):
     return res, q, extra
 
 
-def run_spline(data, cfg, alpha, seed, tuned, norm="inf"):
+def run_spline(data, cfg, alpha, seed, tuned, norm="inf", device="cpu"):
     """norm="inf": the spline of the paper's main results (rotated box); norm="l1": CoCoNet_Spline-l1 (same model,
-    coordinate scores summed: an asymmetric polytope), trained with the spline's tuned settings."""
+    coordinate scores summed: an asymmetric polytope); norm="lp": CoCoNet_Spline-lp (the coordinate scores under a
+    learned l_p(x) norm, p(x) >= 1). All three are trained with the spline's tuned settings."""
     settings = train_settings(cfg, "spline", seed, len(data.x_score), tuned["learning_rate"], tuned["batch_size"])
     t0 = time.time()
     res, q, extra = fit_learned_score(lambda: build_spline(data, cfg, tuned["encoder_hidden_dims"], tuned["num_knots"], norm),
-                                      data, cfg, settings, "cpu")
+                                      data, cfg, settings, device)
     model = res.model
+    if norm == "lp":
+        p = model.exponent(_t(data.x_test)).numpy()
+        extra = {**extra, "p_mean": float(p.mean()), "p_min": float(p.min()), "p_max": float(p.max())}
 
     def volume(x):
         with torch.no_grad():
@@ -644,7 +773,7 @@ def run_spline(data, cfg, alpha, seed, tuned, norm="inf"):
         model.to(device)
         return (lambda xt, rt: model.score(xt, rt)), _t(data.x_test).to(device), q
 
-    return Fitted("spline" if norm == "inf" else "spline_l1", q, model, volume, contains, time.time() - t0,
+    return Fitted({"inf": "spline", "l1": "spline_l1", "lp": "spline_lp"}[norm], q, model, volume, contains, time.time() - t0,
                   sum(p.numel() for p in model.parameters()), res.selected_epoch,
                   extra={"tuned": tuned, **extra}, history=res.history, gauge=gauge)
 
@@ -723,12 +852,14 @@ def run_method(method, data, cfg, tuned=None, device="cpu", encoder_input="xf"):
         return run_ellipsoid(method, data, cfg, alpha)
     if method in ("mvcs", "mvcs_free"):
         return run_mvcs(data, cfg, alpha, data.seed, convex=(method == "mvcs"))
+    if method == "mvcs_learned_center":
+        return run_mvcs_learned_center(data, cfg, alpha, data.seed)
     if method in ("mvcs_multi", "mvcs_multi_free"):
         return run_mvcs_multi(data, cfg, alpha, data.seed, convex=(method == "mvcs_multi"))
     if method == "pbs":
         return run_pbs(data, cfg, alpha, data.seed)
     if method == "gcqr":
-        return run_gcqr(data, cfg, alpha, data.seed)
+        return run_gcqr(data, cfg, alpha, data.seed, device)
     if method == "grcp":
         return run_grcp(data, cfg, alpha, data.seed)
     if method in ("otcp", "otcp_plus"):
@@ -739,6 +870,8 @@ def run_method(method, data, cfg, tuned=None, device="cpu", encoder_input="xf"):
         return run_japan(data, cfg, alpha, data.seed)
     if method in ("spline", "spline_l1"):
         return run_spline(data, cfg, alpha, data.seed, tuned, norm="inf" if method == "spline" else "l1")
+    if method == "spline_lp":                          # ray volumes in training: on the GPU when one is visible
+        return run_spline(data, cfg, alpha, data.seed, tuned, norm="lp", device=device)
     if method == "icnn":
         return run_icnn(data, cfg, alpha, data.seed, tuned, device, encoder_input)
     raise ValueError(f"unknown method {method!r}")
@@ -746,11 +879,13 @@ def run_method(method, data, cfg, tuned=None, device="cpu", encoder_input="xf"):
 
 def evaluate(fit, data, alpha):
     """Joint test coverage and mean test volume on the original target scale. A cell with a
-    non-finite or non-positive volume is marked invalid (zero is allowed for the Monte Carlo baselines),
-    and one whose Monte Carlo volume has too few hits is marked not_measurable."""
+    NaN or non-positive volume is marked invalid (zero is allowed for the Monte Carlo baselines), one with
+    an infinite volume (an unbounded GCQR / GRCP region) is marked unbounded with infinite size. A Monte
+    Carlo volume with too few hits keeps status success and is flagged by volume_measurable = False."""
     covered = fit.contains(data.x_test, data.r_test)
     v_std = np.asarray(fit.volume(data.x_test), dtype=float)
-    invalid = int((~np.isfinite(v_std) | ((v_std < 0) if fit.zero_volume_ok else (v_std <= 0))).sum())
+    invalid = int((np.isnan(v_std) | np.isneginf(v_std) | ((v_std < 0) if fit.zero_volume_ok else (v_std <= 0))).sum())
+    unbounded = invalid == 0 and bool(np.isposinf(v_std).any())
     v = v_std * np.exp(float(np.sum(np.log(data.target_std))))
     d = data.d
     row = {"dataset": data.dataset, "seed": data.seed, "method": fit.method, "d": d, "alpha": alpha,
@@ -768,8 +903,8 @@ def evaluate(fit, data, alpha):
     if hasattr(fit.volume, "doubling"):                    # PBS: mean volume at each budget
         row["volume_by_budget_standardized"] = fit.volume.doubling
     row.update({k: v for k, v in fit.extra.items() if k not in ("lambda_candidates", "tuning_candidates")})
-    if row.get("volume_measurable") is False and row["status"] == "success":
-        row["status"] = "not_measurable"
+    if unbounded:
+        row["status"] = "unbounded"
     return row
 
 

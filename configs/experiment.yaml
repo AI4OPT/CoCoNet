@@ -88,6 +88,11 @@ icnn:
 spline:
   max_epochs: 300
   minimum_slope: 1.0e-4
+  learned_p:                             # spline_lp only: its set has no closed-form volume, so the size term uses
+    train_area_directions: 512           # boundary radii along rays, as the ICNN does. d = 2: equally spaced angles
+    eval_area_directions: 2048           #   in training, and for validation
+    train_volume_directions: 512         # d > 2: Sobol directions, redrawn every epoch,
+    eval_volume_directions: 4096         #   and a fixed set for validation
 
 # MVCS around F(x) (the inputs are already residuals), with the authors' hyperparameter grid (60
 # candidates, selected by validation objective). `mvcs` keeps p >= 1 (convex); `mvcs_free` uses
@@ -107,10 +112,38 @@ mvcs:
     p_learning_rate: [0.001, 0.01]
     batch_size: [100, 200, 1000]
 
+# MVCS with its own learned centre and a free exponent (`mvcs_learned_center`): the paper's three-stage
+# training on the standardized responses (centre warm start, then matrix and p, then all jointly), with the
+# paper's epoch budget and learning rates and a 32-candidate grid (selected by validation objective). The
+# centre network has the same width and depth as the matrix net.
+mvcs_learned_center:
+  ridge: 1.0e-6
+  p_init: 2.0
+  p_min: 0.1
+  center_pretrain_learning_rate: 1.0e-4  # stage 1 (warm start)
+  stage1_epochs: 500
+  stage2_epochs: 20
+  stage3_epochs: 200
+  patience: 60                           # early stopping within each stage
+  grad_clip_norm: 5.0
+  nonfinite_batch_tolerance: 0.05
+  grid:
+    hidden_dim: [128, 256]
+    n_layers: [2, 3]
+    center_learning_rate: [0.0001, 0.0005]   # stage 3
+    matrix_learning_rate: [0.001, 0.01]
+    batch_size: [64, 128]
+    p_learning_rate: [0.01]
+
+# Local Ellipsoid: K = max(2d + 5, ceil(f n)) neighbours (n = training rows of D_score) and weight lambda on
+# the local covariance. (f, lambda) is chosen per dataset and seed on D_score alone (36 candidates, which
+# include the original paper's 0.05 / 0.95), by the coverage-admissible smallest-volume rule of the learned
+# scores (coconet/pipeline.py, tune_local_ellipsoid). lambda = 0 is left out: it is the Global Ellipsoid.
+# Real data only; the synthetic shapes keep the original paper's 0.05 / 0.95 (synthetic.local_ellipsoid).
 ellipsoid:
   covariance_ridge: 1.0e-6
-  neighbor_fraction: 0.05                # K = max(2d + 5, ceil(0.05 n)), n = training rows of D_score
-  local_weight: 0.95
+  neighbor_fraction_grid: [0.01, 0.02, 0.05, 0.1, 0.2, 0.3]
+  local_weight_grid: [0.5, 0.7, 0.8, 0.9, 0.95, 0.99]
 
 empirical_copula:
   beta: 0.1
@@ -141,34 +174,37 @@ pbs:
   alpha_init: 1.0                        # initial strong-convexity weight
   volume_budgets: [32768, 65536]         # the last one is reported
 
-# GCQR (Conrad, Moulines and Perez, ICML 2026). Each configuration (hidden width, layers, learning rate)
-# of the PICNN potential is trained with Adam; the lowest validation geometric-quantile loss is kept.
-# Boundary search: 1024 candidates, then 30 Adam steps at lr 0.05 (baselines/gcqr.py).
-# Volume: the paper's ball Monte Carlo (App. L.2) on a fixed random subset of test points; fewer than
-# min_hits draws inside in total = not measurable.
+# GCQR (Conrad, Moulines and Perez, ICML 2026), on residuals whitened by the D_score residual covariance
+# (the transformation-retransformation step of the paper's App. H). Each configuration (hidden width, layers,
+# learning rate) of the PICNN potential is trained with Adam on 128 quantile indices per observation (32 on
+# the validation split), as in the paper's implementation; the lowest validation geometric-quantile loss is
+# kept. Training and scoring run on the GPU when one is visible. Boundary search: 1024 candidates, then 30
+# Adam steps at lr 0.05 (baselines/gcqr.py). Volume: the paper's ball Monte Carlo (App. L.2) on a fixed
+# random subset of test points; when d >= radial_from_dim, or when the ball has no hits at some point, the
+# radial (polar-coordinate) volume is used instead. A region that is still inside at the largest radius is
+# unbounded (infinite size).
 gcqr:
   configurations: [[16, 2, 0.001], [16, 2, 0.01], [32, 4, 0.001], [32, 4, 0.01], [144, 5, 0.001], [144, 5, 0.01]]
   mu: 0.01                               # mu/2 ||u||^2 added to the potential
+  quantile_indices_train: 128
+  quantile_indices_val: 32
   batch_size: 256
   max_epochs: 400
   patience: 30
   volume_points: 300
   volume_draws: 2048
-  min_hits: 100
+  radial_from_dim: 12
+  radial_directions: 128
 
-# GRCP (same paper): Gaussian kernel on the inputs, bandwidth h = c x median pairwise input distance.
-# Each c is calibrated on one half of the validation split; the one with coverage >= 1 - alpha - 0.01 and
-# the smallest mean volume on the other half is kept. A region that still reaches the outer 10% of the
-# sampling ball at more than edge_fraction of the test points is flagged unbounded.
+# GRCP (same paper), on whitened residuals as GCQR: Gaussian kernel on the inputs, bandwidth h = c x median
+# pairwise input distance. Each c is calibrated on one half of the validation split; the c with the
+# smallest mean region size on the other half is kept. Region sizes are radial (polar-coordinate) volumes;
+# an unbounded region has infinite size and is never selected.
 grcp:
   bandwidth_factors: [0.1, 0.3, 1.0, 3.0, 10.0]
-  coverage_slack: 0.01
   selection_volume_points: 60
-  selection_volume_draws: 1024
   volume_points: 300
-  volume_draws: 2048
-  min_hits: 100
-  edge_fraction: 0.01
+  radial_directions: 512
 
 # OT-CP / OT-CP+ (Thurin, Nadjahi and Boyer, 2025), the authors' code. OT-CP+ uses k = n/10 neighbours
 # when the dataset has at most 1500 rows, else sqrt(n), n = calibration size. Volume: the authors' box
@@ -225,6 +261,9 @@ synthetic:
     learning_rate: 0.002
     batch_size: 32
     encoder_hidden_dims: [64, 32]
-  threads: 8                             # torch threads (icnn: 4)
+  threads: 8                             # torch threads (icnn, spline_lp: 4)
+  local_ellipsoid:                       # fixed, not tuned: the original paper's setting (real data: grid above)
+    neighbor_fraction: 0.05
+    local_weight: 0.95
   iou_grid: 500                          # IoU on a 500 x 500 residual grid ...
   iou_inputs: 25                         # ... averaged over x = (0, 0) and 24 random inputs

@@ -3,9 +3,10 @@
     python run.py --dataset enb --method icnn
     python run.py --dataset enb --method spline --seeds 0 1
     python run.py --dataset enb --method spline_l1 --seeds 0 1
+    python run.py --dataset enb --method spline_lp --seeds 0 1
 
 Per (dataset, seed): fit the MLP point predictor, tune icnn / spline (once; the choice is saved in
-<output-dir>/tuning and reused by later runs; spline_l1 reuses the spline's), train and calibrate the method, evaluate on the
+<output-dir>/tuning and reused by later runs; spline_l1 and spline_lp reuse the spline's), train and calibrate the method, evaluate on the
 test split and write <output-dir>/<dataset>/<method>/seed<S>/row.json.
 """
 
@@ -66,7 +67,7 @@ def main():
         sys.exit("--encoder-input applies to icnn only")
     seeds = args.seeds if args.seeds is not None else list(cfg["seeds"])
 
-    device = "cuda" if args.method == "icnn" and torch.cuda.is_available() else "cpu"
+    device = "cuda" if args.method in ("icnn", "gcqr", "spline_lp") and torch.cuda.is_available() else "cpu"
 
     rows, failed = [], 0
     for seed in seeds:
@@ -81,10 +82,10 @@ def main():
 
         try:
             tuned = None
-            if args.method in ("icnn", "spline", "spline_l1"):
+            if args.method in ("icnn", "spline", "spline_l1", "spline_lp"):
                 # Every encoder-ablation arm reuses the settings tuned for the default model ([x, F(x)]);
-                # the l_1 spline reuses the settings tuned for the spline.
-                tuned_as = "spline" if args.method == "spline_l1" else args.method
+                # the l_1 and l_p splines reuse the settings tuned for the spline.
+                tuned_as = "icnn" if args.method == "icnn" else "spline"
                 tuning_dir = Path(args.tuning_dir) if args.tuning_dir else Path(args.output_dir) / "tuning"
                 path = tuning_dir / tuned_as / f"{args.dataset}__seed{seed}.json"
                 if not path.exists():

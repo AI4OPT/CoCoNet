@@ -58,10 +58,14 @@ def _mahalanobis(r, chol):
     return np.sqrt(np.maximum((z ** 2).sum(axis=1), 0.0))
 
 
-def _volume(q, chol, d):
+def _log_volume(q, chol, d):
     log_det = 2.0 * np.log(np.diagonal(chol, axis1=-2, axis2=-1)).sum(axis=-1)
     log_unit_ball = (d / 2.0) * math.log(math.pi) - math.lgamma(d / 2.0 + 1.0)
-    return np.exp(d * math.log(max(q, 1e-300)) + 0.5 * log_det + log_unit_ball)
+    return d * math.log(max(q, 1e-300)) + 0.5 * log_det + log_unit_ball
+
+
+def _volume(q, chol, d):
+    return np.exp(_log_volume(q, chol, d))
 
 
 class GlobalEllipsoid:
@@ -116,3 +120,6 @@ class LocalEllipsoid(GlobalEllipsoid):
 
     def volume(self, x, q):
         return _volume(q, self._chol(x), self.d)
+
+    def log_volume(self, x, q):
+        return _log_volume(q, self._chol(x), self.d)
